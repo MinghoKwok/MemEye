@@ -1,4 +1,5 @@
 import json
+import logging
 import math
 import re
 from collections import Counter
@@ -19,6 +20,14 @@ STOPWORDS = {
 }
 
 _RETRIEVER_CACHE: Dict[Tuple[Any, ...], "_BaseRetriever"] = {}
+
+log = logging.getLogger(__name__)
+if not log.handlers:
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+    log.addHandler(_handler)
+    log.propagate = False
+log.setLevel(logging.INFO)
 
 
 def _tokenize(text: str) -> List[str]:
@@ -83,16 +92,20 @@ def _keyword_overlap(query_tokens: List[str], doc_tokens: List[str]) -> float:
 
 
 def _normalize_backend(config: Dict[str, Any]) -> str:
+    # Prefer an explicit backend; otherwise infer the legacy default from the method name.
     backend = str(config.get("retrieval_backend", "")).strip().lower()
     if backend:
         return backend
     method_name = str(config.get("name", "")).strip().lower()
-    if method_name in {"semantic_rag_text_only", "semantic_rag_multimodal"}:
+    if method_name == "semantic_rag_multimodal":
+        return "dense_multimodal"
+    if method_name == "semantic_rag_text_only":
         return "dense_text"
     return "legacy_sparse"
 
 
 def _normalize_corpus(config: Dict[str, Any]) -> str:
+    # Keep the corpus type explicit so retrieval indexes are not accidentally mixed.
     corpus = str(config.get("retrieval_corpus", "round_text")).strip().lower()
     corpus = corpus or "round_text"
     if corpus != "round_text":
@@ -104,6 +117,7 @@ def _normalize_corpus(config: Dict[str, Any]) -> str:
 
 
 def _dataset_round_order(dataset: MemoryBenchmarkDataset) -> List[str]:
+    # Preserve the benchmark session order when ranking and expanding rounds.
     ordered: List[str] = []
     for session_id in dataset.session_order():
         session = dataset.get_session(session_id)
@@ -125,6 +139,7 @@ def _resolve_notes_path(dataset: MemoryBenchmarkDataset, config: Dict[str, Any])
 
 
 def _load_note_texts(dataset: MemoryBenchmarkDataset, config: Dict[str, Any]) -> Tuple[Dict[str, str], Path]:
+    # Optional retrieval notes are loaded once and keyed by round id.
     notes_path = _resolve_notes_path(dataset, config)
     if not notes_path.exists():
         raise FileNotFoundError(
@@ -160,6 +175,7 @@ def _build_corpus_rows(
     dataset: MemoryBenchmarkDataset,
     config: Dict[str, Any],
 ) -> Tuple[List[Tuple[str, str]], Dict[str, Any]]:
+    # Build one searchable text row per benchmark round.
     corpus = _normalize_corpus(config)
     modality = _normalize_modality(config)
 
@@ -182,6 +198,7 @@ def _expand_with_neighbors(
     session_ids: List[str],
     window: int,
 ) -> List[str]:
+    # Neighbor expansion adds local dialogue context around seed hits.
     if window <= 0:
         return seed_round_ids
 
@@ -212,12 +229,34 @@ def _expand_with_neighbors(
 
 class _BaseRetriever:
     def __init__(self, dataset: MemoryBenchmarkDataset, config: Dict[str, Any]) -> None:
+        # Cache shared dataset/config state for all retrieval backends.
         self.dataset = dataset
         self.config = config
         self.top_k = int(config.get("top_k", 10))
         self.neighbor_window = int(config.get("neighbor_window", 1))
         self.session_ids = dataset.session_order()
         self.corpus_rows, self.corpus_meta = _build_corpus_rows(dataset, config)
+
+    def _candidate_log_limit(self) -> int:
+        # Log at least top_k candidates so the run log explains the selected seeds.
+        return max(5, self.top_k)
+
+    def _candidate_rows(self, scored: List[Tuple[float, str, Dict[str, Any]]]) -> List[Dict[str, Any]]:
+        return [row for _, _, row in scored[: self._candidate_log_limit()]]
+
+    def _clue_coverage(self, clue_rounds: List[str], round_ids: List[str]) -> Dict[str, Any]:
+        # Clue coverage is a debug-only oracle diagnostic; it is not used for retrieval.
+        round_set = set(round_ids)
+        ranks = {round_id: idx + 1 for idx, round_id in enumerate(round_ids)}
+        hits = [round_id for round_id in clue_rounds if round_id in round_set]
+        misses = [round_id for round_id in clue_rounds if round_id not in round_set]
+        return {
+            "hit_count": len(hits),
+            "total_count": len(clue_rounds),
+            "hit_round_ids": hits,
+            "missed_round_ids": misses,
+            "hit_ranks": {round_id: ranks[round_id] for round_id in hits},
+        }
 
     def _build_debug_info(
         self,
@@ -226,7 +265,10 @@ class _BaseRetriever:
         selected_round_ids: List[str],
         top_candidates: List[Dict[str, Any]],
     ) -> Dict[str, Any]:
+        # Store both seed and final selected coverage for post-run debugging.
         clue_rounds = list(qa.get("clue", []) or [])
+        seed_coverage = self._clue_coverage(clue_rounds, seed_round_ids)
+        selected_coverage = self._clue_coverage(clue_rounds, selected_round_ids)
         debug: Dict[str, Any] = {
             "retrieval_backend": self.config.get("retrieval_backend", "legacy_sparse"),
             "retrieval_corpus": self.corpus_meta.get("retrieval_corpus", "round_text"),
@@ -236,7 +278,10 @@ class _BaseRetriever:
             "seed_round_ids": seed_round_ids,
             "selected_round_ids": selected_round_ids,
             "top_candidates": top_candidates,
-            "clue_hit_count": sum(1 for rid in selected_round_ids if rid in clue_rounds),
+            "clue_round_ids": clue_rounds,
+            "seed_clue_coverage": seed_coverage,
+            "selected_clue_coverage": selected_coverage,
+            "clue_hit_count": selected_coverage["hit_count"],
             "corpus_entry_count": self.corpus_meta.get("corpus_entry_count", 0),
         }
         notes_path = self.corpus_meta.get("retrieval_notes_json")
@@ -244,12 +289,47 @@ class _BaseRetriever:
             debug["retrieval_notes_json"] = notes_path
         return debug
 
+    def _log_retrieval_debug(self, qa: Dict[str, Any], debug: Dict[str, Any]) -> None:
+        # Emit a complete retrieval trace to stdout/stderr for nohup and run logs.
+        question = str(qa.get("question", "")).strip()
+        seed_cov = debug.get("seed_clue_coverage", {})
+        selected_cov = debug.get("selected_clue_coverage", {})
+        log.info(
+            "[retrieval] backend=%s modality=%s top_k=%s neighbor_window=%s question=%r",
+            debug.get("retrieval_backend"),
+            debug.get("method_modality"),
+            debug.get("top_k"),
+            debug.get("neighbor_window"),
+            question,
+        )
+        log.info(
+            "[retrieval] seed_rounds=%s selected_rounds=%s",
+            debug.get("seed_round_ids", []),
+            debug.get("selected_round_ids", []),
+        )
+        log.info(
+            "[retrieval] clue_coverage seed=%s/%s hits=%s misses=%s ranks=%s | selected=%s/%s hits=%s misses=%s ranks=%s",
+            seed_cov.get("hit_count", 0),
+            seed_cov.get("total_count", 0),
+            seed_cov.get("hit_round_ids", []),
+            seed_cov.get("missed_round_ids", []),
+            seed_cov.get("hit_ranks", {}),
+            selected_cov.get("hit_count", 0),
+            selected_cov.get("total_count", 0),
+            selected_cov.get("hit_round_ids", []),
+            selected_cov.get("missed_round_ids", []),
+            selected_cov.get("hit_ranks", {}),
+        )
+        for rank, candidate in enumerate(debug.get("top_candidates", []), start=1):
+            log.info("[retrieval] candidate_rank=%s %s", rank, candidate)
+
     def select(self, qa: Dict[str, Any]) -> Tuple[List[str], Dict[str, Any]]:
         raise NotImplementedError
 
 
 class _SparseRetriever(_BaseRetriever):
     def __init__(self, dataset: MemoryBenchmarkDataset, config: Dict[str, Any]) -> None:
+        # Prepare TF-IDF/lexical candidates for the legacy sparse backend.
         super().__init__(dataset, config)
         self.lexical_weight = float(config.get("lexical_weight", 0.35))
         self.semantic_weight = float(config.get("semantic_weight", 0.65))
@@ -301,12 +381,13 @@ class _SparseRetriever(_BaseRetriever):
             qa,
             seed_round_ids,
             selected_round_ids,
-            [row for _, _, row in scored[:5]],
+            self._candidate_rows(scored),
         )
 
 
 class _DenseTextRetriever(_BaseRetriever):
     def __init__(self, dataset: MemoryBenchmarkDataset, config: Dict[str, Any]) -> None:
+        # Encode all round texts once; query embeddings are computed per question.
         super().__init__(dataset, config)
         from .embeddings import TextEmbedder
 
@@ -318,6 +399,7 @@ class _DenseTextRetriever(_BaseRetriever):
 
     def select(self, qa: Dict[str, Any]) -> Tuple[List[str], Dict[str, Any]]:
         query_text = str(qa.get("question", "")).strip()
+        log.info("====== Dense Text Retrieving and embedding for question: %s =======", query_text)
         if not query_text or not self.round_texts:
             return [], self._build_debug_info(qa, [], [], [])
 
@@ -345,7 +427,7 @@ class _DenseTextRetriever(_BaseRetriever):
             qa,
             seed_round_ids,
             selected_round_ids,
-            [row for _, _, row in scored[:5]],
+            self._candidate_rows(scored),
         )
         debug["text_embedding_model"] = self.text_embedding_model
         debug["caption_text_included"] = self.corpus_meta.get("modality") == "text_only"
@@ -355,6 +437,7 @@ class _DenseTextRetriever(_BaseRetriever):
 
 class _DenseMultimodalRetriever(_BaseRetriever):
     def __init__(self, dataset: MemoryBenchmarkDataset, config: Dict[str, Any]) -> None:
+        # Encode round text and every round image so query text can rank both modalities.
         super().__init__(dataset, config)
         from .embeddings import TextEmbedder, get_multimodal_embedder
 
@@ -405,6 +488,7 @@ class _DenseMultimodalRetriever(_BaseRetriever):
 
     def select(self, qa: Dict[str, Any]) -> Tuple[List[str], Dict[str, Any]]:
         query_text = str(qa.get("question", "")).strip()
+        log.info("====== Dense Multimodal retrieving for question: %s =======", query_text)
         if not query_text or not self.round_rows:
             return [], self._build_debug_info(qa, [], [], [])
 
@@ -412,11 +496,15 @@ class _DenseMultimodalRetriever(_BaseRetriever):
         image_query_vec: Optional[List[float]] = None
         if self.text_dense_weight > 0:
             text_query_vec = self.text_embedder.embed_query(query_text)
+            log.info("[retrieval] text_dense_weight=%s built_text_query_vec_len=%s", self.text_dense_weight, len(text_query_vec) if text_query_vec else 0)
         if self.image_dense_weight > 0:
             image_query_vec = self.mm_embedder.embed_text(query_text)
+            log.info("[retrieval] image_dense_weight=%s built_image_query_vec_len=%s", self.image_dense_weight, len(image_query_vec) if image_query_vec else 0)
 
         scored: List[Tuple[float, str, Dict[str, Any]]] = []
+        # Track image indexing volume for retrieval diagnostics.
         total_indexed_images = 0
+        log.info("[retrieval] round_rows_count=%s top_k=%s neighbor_window=%s", len(self.round_rows), self.top_k, self.neighbor_window)
         for round_id, text_vec, image_items in self.round_rows:
             text_score = _dense_cosine(text_query_vec or [], text_vec or [])
             total_indexed_images += len(image_items)
@@ -427,6 +515,7 @@ class _DenseMultimodalRetriever(_BaseRetriever):
                 if score >= image_score:
                     image_score = score
                     best_image_path = image_path
+            # Combine text-query-to-text and text-query-to-image similarities.
             score = (self.text_dense_weight * text_score) + (self.image_dense_weight * image_score)
             scored.append(
                 (
@@ -451,7 +540,7 @@ class _DenseMultimodalRetriever(_BaseRetriever):
             qa,
             seed_round_ids,
             selected_round_ids,
-            [row for _, _, row in scored[:5]],
+            self._candidate_rows(scored),
         )
         debug["text_embedding_model"] = self.text_embedding_model
         debug["multimodal_embedding_model"] = self.mm_model
@@ -465,6 +554,7 @@ class _DenseMultimodalRetriever(_BaseRetriever):
 
 
 def _cache_key(dataset: MemoryBenchmarkDataset, config: Dict[str, Any]) -> Tuple[Any, ...]:
+    # Include dataset mtimes and retrieval parameters so cached embeddings stay valid.
     backend = _normalize_backend(config)
     corpus = _normalize_corpus(config)
     relevant_keys = [
@@ -495,6 +585,7 @@ def _cache_key(dataset: MemoryBenchmarkDataset, config: Dict[str, Any]) -> Tuple
 
 
 def _get_retriever(dataset: MemoryBenchmarkDataset, config: Dict[str, Any]) -> _BaseRetriever:
+    # Reuse retrievers across questions in the same run to avoid rebuilding embeddings.
     key = _cache_key(dataset, config)
     retriever = _RETRIEVER_CACHE.get(key)
     if retriever is not None:
@@ -522,8 +613,10 @@ def select_round_ids_for_qa(
     config: Dict[str, Any],
     runtime_info: Optional[Dict[str, Any]] = None,
 ) -> List[str]:
+    # Select candidate rounds and log retrieval diagnostics for this question.
     retriever = _get_retriever(dataset, config)
     selected_round_ids, debug = retriever.select(qa)
+    retriever._log_retrieval_debug(qa, debug)
     if runtime_info is not None:
         runtime_info.clear()
         runtime_info.update(debug)
